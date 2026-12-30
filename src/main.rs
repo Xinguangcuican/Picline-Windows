@@ -307,11 +307,104 @@ struct Card {
     shot: usize,
 }
 
-/// What the pointer is over: a card, or the cross that takes it down.
+/// The two buttons in the corners of a card: preview at the top left, the
+/// way out at the top right.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Control {
+    Preview,
+    Discard,
+}
+
+/// What the pointer is over: a card, or one of its corner buttons.
 #[derive(Clone, Copy)]
 struct Hit {
     shot: usize,
-    close: bool,
+    control: Option<Control>,
+}
+
+/// Where a corner button sits on a card, in strip coordinates.
+fn control_center(card: &Card, control: Control, scale: f32) -> (f32, f32) {
+    // On a very narrow card the two buttons close in to quarters, so neither
+    // hangs off the edge or sits on top of the other.
+    let inset = (12.0 * scale).min(card.w / 4.0);
+    match control {
+        Control::Preview => (card.x + inset, card.y + inset),
+        Control::Discard => (card.x + card.w - inset, card.y + inset),
+    }
+}
+
+/// Which corner button a point lands on, if either. The reach is a little
+/// larger than the disc, so a button is easy to hit without aiming.
+fn control_at(card: &Card, x: f32, y: f32, scale: f32) -> Option<Control> {
+    let reach = (11.0 * scale).min(card.w / 4.0);
+    for control in [Control::Preview, Control::Discard] {
+        let (cx, cy) = control_center(card, control, scale);
+        if (x - cx).abs() <= reach && (y - cy).abs() <= reach {
+            return Some(control);
+        }
+    }
+    None
+}
+
+/// Draws one corner button. The one under the pointer sits a touch larger
+/// with a deeper, wider shadow, so it reads as raised.
+fn draw_control(painter: &Painter, card: &Card, control: Control, scale: f32, hot: bool) {
+    let (cx, cy) = control_center(card, control, scale);
+    let r = (if hot { 10.5 } else { 9.5 }) * scale;
+    let r = r.min(card.w / 4.0);
+    if hot {
+        // A few soft rings under the disc: wider and darker than the resting
+        // shadow, so the lift is visible against any wallpaper.
+        for (spread, alpha) in [(3.2, 26), (2.2, 42), (1.2, 58)] {
+            let grow = spread * scale;
+            let sr = r + grow;
+            painter.rounded(
+                cx - sr,
+                cy - sr + 2.0 * scale,
+                sr * 2.0,
+                sr * 2.0,
+                sr,
+                argb(alpha, 0, 0, 0),
+            );
+        }
+    } else {
+        painter.rounded(
+            cx - r + 0.5 * scale,
+            cy - r + 1.5 * scale,
+            r * 2.0,
+            r * 2.0,
+            r,
+            argb(70, 0, 0, 0),
+        );
+    }
+    painter.rounded(cx - r, cy - r, r * 2.0, r * 2.0, r, argb(238, 26, 26, 28));
+    painter.rounded_outline(
+        cx - r,
+        cy - r,
+        r * 2.0,
+        r * 2.0,
+        r,
+        1.0 * scale,
+        argb(90, 255, 255, 255),
+    );
+    let ink = argb(240, 245, 245, 245);
+    match control {
+        Control::Discard => {
+            let arm = 3.6 * scale * if hot { 1.1 } else { 1.0 };
+            painter.line((cx - arm, cy - arm), (cx + arm, cy + arm), 1.6 * scale, ink);
+            painter.line((cx - arm, cy + arm), (cx + arm, cy - arm), 1.6 * scale, ink);
+        }
+        Control::Preview => {
+            // An eye: two arcs meeting at the corners, with a pupil in the
+            // middle. The same shape the Mac button uses.
+            let w = 4.6 * scale * if hot { 1.1 } else { 1.0 };
+            let h = 3.6 * scale * if hot { 1.1 } else { 1.0 };
+            painter.curve((cx - w, cy), (cx + w, cy), (cx, cy - h * 1.25), 1.3 * scale, ink);
+            painter.curve((cx - w, cy), (cx + w, cy), (cx, cy + h * 1.25), 1.3 * scale, ink);
+            let pr = 1.7 * scale * if hot { 1.08 } else { 1.0 };
+            painter.rounded(cx - pr, cy - pr, pr * 2.0, pr * 2.0, pr, ink);
+        }
+    }
 }
 
 /// Largest rectangle with that shape that fits in the box.
@@ -374,6 +467,8 @@ struct App {
     cards: Vec<Card>,
     /// The card the pointer is over, by shot index.
     hover: Option<usize>,
+    /// The corner button the pointer is over, if it is on one.
+    hover_control: Option<Control>,
     /// Whether the strip is currently catching the mouse. It only does so
     /// while a card is under the pointer, so the rope never eats a click meant
     /// for a maximised window's buttons.
@@ -455,6 +550,7 @@ impl App {
             origin: (0, 0),
             cards: Vec::new(),
             hover: None,
+            hover_control: None,
             catching: false,
             menu_open: false,
             preview_open: false,
@@ -756,8 +852,10 @@ impl App {
                         );
                     }
 
-                    // Under the pointer: an accent edge and the cross that
-                    // takes the picture down, the same way out as on the Mac.
+                    // Under the pointer: an accent edge and the two corner
+                    // buttons — preview on the left, the way out on the right,
+                    // the same arrangement as on the Mac. The one under the
+                    // pointer lifts with a deeper shadow.
                     if self.hover == Some(card.shot) {
                         painter.rounded_outline(
                             card.x,
@@ -768,40 +866,10 @@ impl App {
                             2.0 * scale,
                             argb(220, 74, 144, 255),
                         );
-                        let r = 9.5 * scale;
-                        let cross_x = card.x + card.w - 12.0 * scale;
-                        let cross_y = card.y + 12.0 * scale;
-                        painter.rounded(
-                            cross_x - r,
-                            cross_y - r,
-                            r * 2.0,
-                            r * 2.0,
-                            r,
-                            argb(238, 26, 26, 28),
-                        );
-                        painter.rounded_outline(
-                            cross_x - r,
-                            cross_y - r,
-                            r * 2.0,
-                            r * 2.0,
-                            r,
-                            1.0 * scale,
-                            argb(90, 255, 255, 255),
-                        );
-                        let arm = 3.6 * scale;
-                        let ink = argb(240, 245, 245, 245);
-                        painter.line(
-                            (cross_x - arm, cross_y - arm),
-                            (cross_x + arm, cross_y + arm),
-                            1.6 * scale,
-                            ink,
-                        );
-                        painter.line(
-                            (cross_x - arm, cross_y + arm),
-                            (cross_x + arm, cross_y - arm),
-                            1.6 * scale,
-                            ink,
-                        );
+                        for control in [Control::Preview, Control::Discard] {
+                            let hot = self.hover_control == Some(control);
+                            draw_control(&painter, card, control, scale, hot);
+                        }
                     }
                 }
                 laid_out = cards;
@@ -877,24 +945,21 @@ impl App {
     }
 
     fn hit_at(&self, x: f32, y: f32) -> Option<Hit> {
-        let reach = 11.0 * self.scale;
         for card in self.cards.iter().rev() {
-            // The cross is only live on the card the pointer is already on, so
-            // it never takes a click from a neighbour.
+            // The corner buttons are only live on the card the pointer is
+            // already on, so they never take a click from a neighbour.
             if self.hover == Some(card.shot) {
-                let cross_x = card.x + card.w - 12.0 * self.scale;
-                let cross_y = card.y + 12.0 * self.scale;
-                if (x - cross_x).abs() <= reach && (y - cross_y).abs() <= reach {
+                if let Some(control) = control_at(card, x, y, self.scale) {
                     return Some(Hit {
                         shot: card.shot,
-                        close: true,
+                        control: Some(control),
                     });
                 }
             }
             if x >= card.x && x <= card.x + card.w && y >= card.y && y <= card.y + card.h {
                 return Some(Hit {
                     shot: card.shot,
-                    close: false,
+                    control: None,
                 });
             }
         }
@@ -1009,20 +1074,23 @@ impl App {
         }
     }
 
-    fn set_hover(&mut self, hover: Option<usize>) {
+    fn set_hover(&mut self, hit: Option<Hit>) {
         // While a picture is being carried the strip must stay out of the way:
         // taking the mouse back here would put the line between the picture
         // and the window it is being dropped on.
         if self.dragging {
             return;
         }
+        let hover = hit.map(|h| h.shot);
+        let control = hit.and_then(|h| h.control);
         // A drag coming in is the other way round: there the strip has to keep
         // the mouse, or the shell has nowhere to drop.
         let catching = hover.is_some() || self.drop_in_flight;
-        if self.hover == hover && self.catching == catching {
+        if self.hover == hover && self.hover_control == control && self.catching == catching {
             return;
         }
         self.hover = hover;
+        self.hover_control = control;
         self.refresh();
         self.set_catching(catching);
     }
@@ -1974,7 +2042,7 @@ impl App {
         // Whatever the pointer is over decides whether the strip catches the
         // mouse at all, and which card shows its cross.
         let hit = if self.shown { self.current_hit() } else { None };
-        self.set_hover(hit.map(|h| h.shot));
+        self.set_hover(hit);
     }
 
     /// The recorder has finished. Apply what it chose; if the system refuses
@@ -2437,14 +2505,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     app.maybe_drag();
                 }
                 let hit = app.current_hit();
-                app.set_hover(hit.map(|h| h.shot));
+                app.set_hover(hit);
                 return LRESULT(0);
             }
             WM_SETCURSOR => {
-                // A hand over the cross, the four arrows over the picture: it
-                // can be carried anywhere a file can be dropped.
+                // A hand over either corner button, the four arrows over the
+                // picture: it can be carried anywhere a file can be dropped.
                 let shape = match app.current_hit() {
-                    Some(hit) if hit.close => IDC_HAND,
+                    Some(hit) if hit.control.is_some() => IDC_HAND,
                     Some(_) => IDC_SIZEALL,
                     None => IDC_ARROW,
                 };
@@ -2456,9 +2524,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             WM_LBUTTONDOWN => {
                 match app.current_hit() {
-                    Some(hit) if hit.close => {
+                    Some(hit) if hit.control == Some(Control::Discard) => {
                         clipboard::trace(&format!("cross clicked on shot {}", hit.shot));
                         app.forget(hit.shot)
+                    }
+                    Some(hit) if hit.control == Some(Control::Preview) => {
+                        clipboard::trace(&format!("preview button clicked on shot {}", hit.shot));
+                        app.preview(hit.shot);
                     }
                     Some(hit) => {
                         // Picking happens on the way down, so a drag that
@@ -2503,7 +2575,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             WM_LBUTTONDBLCLK => {
                 if let Some(hit) = app.current_hit() {
-                    if !hit.close {
+                    if hit.control.is_none() {
                         app.preview(hit.shot);
                     }
                 }
@@ -2747,5 +2819,44 @@ fn main() {
         }
 
         drop(Box::from_raw(app));
+    }
+}
+
+#[cfg(test)]
+mod control_tests {
+    use super::*;
+
+    fn card(x: f32, w: f32) -> Card {
+        Card { x, y: 40.0, w, h: 104.0, shot: 0 }
+    }
+
+    /// Top left is preview, top right is the way out, and the middle of the
+    /// picture is neither: a press there picks the card out.
+    #[test]
+    fn corners_are_buttons_and_middle_is_not() {
+        let c = card(100.0, 150.0);
+        assert!(matches!(control_at(&c, 108.0, 48.0, 1.0), Some(Control::Preview)));
+        assert!(matches!(control_at(&c, 242.0, 48.0, 1.0), Some(Control::Discard)));
+        assert!(control_at(&c, 175.0, 92.0, 1.0).is_none());
+        assert!(control_at(&c, 108.0, 136.0, 1.0).is_none());
+    }
+
+    /// A small card splits the corners between the two buttons rather than
+    /// letting the left one swallow the right.
+    #[test]
+    fn small_cards_still_have_both_buttons() {
+        let c = card(10.0, 20.0);
+        let left = control_at(&c, 12.0, 44.0, 1.0);
+        let right = control_at(&c, 28.0, 44.0, 1.0);
+        assert!(matches!(left, Some(Control::Preview)));
+        assert!(matches!(right, Some(Control::Discard)));
+    }
+
+    /// The same finger on a high-DPI screen reaches the same button.
+    #[test]
+    fn scaling_moves_the_hit_area_with_the_drawing() {
+        let c = card(100.0, 300.0);
+        assert!(matches!(control_at(&c, 124.0, 64.0, 2.0), Some(Control::Preview)));
+        assert!(matches!(control_at(&c, 376.0, 64.0, 2.0), Some(Control::Discard)));
     }
 }
