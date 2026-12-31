@@ -40,7 +40,7 @@ pub const RESULT_CLEARED: usize = 1;
 pub const RESULT_PICKED: usize = 2;
 
 /// A combination to hold down. `modifiers` keeps the Win32 `MOD_*` bits.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HotKey {
     modifiers: u32,
     key: u32,

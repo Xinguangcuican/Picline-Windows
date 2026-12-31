@@ -158,19 +158,20 @@ const CARRY_TRAVEL: f32 = 5.0;
 /// Resting this long against the edge brings the line down. Long enough that a
 /// quick trip to a maximised window's buttons does not.
 const REVEAL_DELAY: Duration = Duration::from_millis(90);
-/// Away this long and it goes back up.
-const RETRACT_DELAY: Duration = Duration::from_millis(500);
+/// Away this long and it goes back up. Short like the Mac side: leaving the
+/// rope or a card should tuck the line away at once.
+const RETRACT_DELAY: Duration = Duration::from_millis(200);
 /// After a picture arrives the line shows itself for this long, so you can see
-/// that it took, and then puts itself away again.
-const PEEK_FOR: Duration = Duration::from_millis(1600);
+/// that it took, and then puts itself away again. One second, matching macOS.
+const PEEK_FOR: Duration = Duration::from_millis(1000);
 /// The clipboard is often still held by the app that just wrote it. Wait a
 /// moment, then keep trying every tick for this many attempts.
 const CLIPBOARD_SETTLE: Duration = Duration::from_millis(60);
 const CLIPBOARD_TRIES: u32 = 24;
 /// One slide, either way, in seconds.
 const SLIDE: f32 = 0.20;
-/// How far below the strip the pointer still counts as "on the line".
-const ZONE_SLACK: i32 = 24;
+/// How far around each card still counts as "on the line".
+const ZONE_MARGIN: f32 = 12.0;
 /// Pictures kept in memory. The oldest drops off the left.
 const MAX_SHOTS: usize = 12;
 
@@ -570,10 +571,6 @@ impl App {
             sorting: None,
             sort_order: None,
         }
-    }
-
-    fn height(&self) -> i32 {
-        self.canvas.as_ref().map(|c| c.height).unwrap_or(0)
     }
 
     /// Sizes the strip for that screen: full width, one panel tall, scaled by
@@ -1802,8 +1799,10 @@ impl App {
             Some(shots) => {
                 self.clip_pending = None;
                 let mut arrived = false;
+                let mut repeated = false;
                 for shot in shots {
-                    if self.shots.iter().any(|old| old.hash == shot.hash) {
+                    if already_hanging(&self.shots, shot.hash) {
+                        repeated = true;
                         continue;
                     }
                     self.shots.push(shot);
@@ -1811,6 +1810,11 @@ impl App {
                 }
                 if arrived {
                     self.accepted();
+                } else if repeated {
+                    // The same picture again: still one card, but show the
+                    // line for a moment so the copy is acknowledged instead
+                    // of vanishing without a trace.
+                    self.show_what_arrived();
                 }
             }
             None => {
@@ -1830,10 +1834,12 @@ impl App {
     /// both end up looking identical once they are cards.
     fn add_files(&mut self, paths: &[PathBuf]) {
         let mut arrived = false;
+        let mut repeated = false;
         for path in paths {
             match clipboard::shot_from_path(path) {
                 Some(shot) => {
-                    if self.shots.iter().any(|old| old.hash == shot.hash) {
+                    if already_hanging(&self.shots, shot.hash) {
+                        repeated = true;
                         continue;
                     }
                     self.shots.push(shot);
@@ -1844,6 +1850,8 @@ impl App {
         }
         if arrived {
             self.accepted();
+        } else if repeated {
+            self.show_what_arrived();
         }
     }
 
@@ -1942,16 +1950,12 @@ impl App {
         if was_in_flight != self.drop_in_flight {
             self.refresh();
         }
-        // An empty line was only ever reaching out for a picture, so the strip
-        // that called it down is the whole of its zone.
-        let on_the_line = cursor.x >= self.monitor.left
-            && cursor.x < self.monitor.right
-            && if self.shots.is_empty() {
-                cursor.y >= self.monitor.top && cursor.y < self.monitor.top + catch_band
-            } else {
-                cursor.y >= self.monitor.top
-                    && cursor.y < self.monitor.top + self.height() + ZONE_SLACK
-            };
+        // The rope strip along the top of the screen and each card (with a
+        // small margin). An empty line only owns the band that called it down.
+        let strip_width = self.canvas.as_ref().map(|c| c.width as f32).unwrap_or(0.0);
+        let rope = rope_depth(strip_width, self.scale);
+        let on_the_line = on_the_line(cursor, self.monitor, self.origin, rope,
+                                      &self.cards, self.scale, self.shots.is_empty(), catch_band);
 
         // Coming down: rest against the top edge long enough, and not while a
         // full screen app owns that screen.
@@ -1992,6 +1996,9 @@ impl App {
                 // Once you have come to the line, it answers to the pointer
                 // again, so a pinned line still tucks itself away afterwards.
                 self.pinned = false;
+                // The pointer has found the line during a capture peek: from
+                // here the pointer decides, not the clock.
+                self.peek_until = None;
             } else if self.shots.is_empty() && !carrying && !self.pinned {
                 // Nothing hanging and nothing being carried: there is nothing
                 // to wait for, so it goes on the same tick instead of hovering
@@ -2822,6 +2829,44 @@ fn main() {
     }
 }
 
+/// Whether a picture with this fingerprint is already on the line.
+fn already_hanging(shots: &[Shot], hash: u64) -> bool {
+    shots.iter().any(|old| old.hash == hash)
+}
+
+/// How far below the top of the strip the rope hangs, plus a little slack.
+fn rope_depth(width: f32, scale: f32) -> f32 {
+    let sag = (30.0 * scale).min(width * 0.018);
+    10.0 * scale + 2.0 * sag + 12.0 * scale
+}
+
+/// Whether a screen point counts as on the line: the rope strip along the top
+/// of the screen, or a card with a small margin around it. Space beside the
+/// cards or below the rope is not the line. An empty line only owns the band
+/// that called it down.
+#[allow(clippy::too_many_arguments)]
+fn on_the_line(cursor: POINT, monitor: RECT, origin: (i32, i32), rope_depth: f32,
+               cards: &[Card], scale: f32, empty: bool, catch_band: i32) -> bool {
+    if cursor.x < monitor.left || cursor.x >= monitor.right {
+        return false;
+    }
+    if empty {
+        return cursor.y >= monitor.top && cursor.y < monitor.top + catch_band;
+    }
+    if cursor.y >= monitor.top && (cursor.y - monitor.top) as f32 <= rope_depth {
+        return true;
+    }
+    let margin = ZONE_MARGIN * scale;
+    let x = cursor.x as f32;
+    let y = cursor.y as f32;
+    cards.iter().any(|card| {
+        let left = origin.0 as f32 + card.x - margin;
+        let top = origin.1 as f32 + card.y - margin;
+        x >= left && x <= left + card.w + 2.0 * margin
+            && y >= top && y <= top + card.h + 2.0 * margin
+    })
+}
+
 #[cfg(test)]
 mod control_tests {
     use super::*;
@@ -2858,5 +2903,69 @@ mod control_tests {
         let c = card(100.0, 300.0);
         assert!(matches!(control_at(&c, 124.0, 64.0, 2.0), Some(Control::Preview)));
         assert!(matches!(control_at(&c, 376.0, 64.0, 2.0), Some(Control::Discard)));
+    }
+}
+
+#[cfg(test)]
+mod retract_tests {
+    use super::*;
+
+    fn screen() -> RECT { RECT { left: 0, top: 0, right: 1920, bottom: 1080 } }
+    fn pp(x: i32, y: i32) -> POINT { POINT { x, y } }
+    fn card(x: f32) -> Card { Card { x, y: 60.0, w: 150.0, h: 104.0, shot: 0 } }
+
+    /// The rope strip along the top and the card itself keep the line down.
+    #[test]
+    fn rope_and_card_are_on_the_line() {
+        let cards = vec![card(885.0)];
+        let rope = rope_depth(1920.0, 1.0);
+        assert!(on_the_line(pp(960, 20), screen(), (0, 0), rope, &cards, 1.0, false, 56));
+        assert!(on_the_line(pp(960, 120), screen(), (0, 0), rope, &cards, 1.0, false, 56));
+    }
+
+    /// A browser toolbar beside the cards, or the empty space below them, is
+    /// not the line: the old full-width band kept the line open from there.
+    #[test]
+    fn beside_and_below_the_cards_is_not_the_line() {
+        let cards = vec![card(885.0)];
+        let rope = rope_depth(1920.0, 1.0);
+        assert!(!on_the_line(pp(200, 120), screen(), (0, 0), rope, &cards, 1.0, false, 56));
+        assert!(!on_the_line(pp(960, 220), screen(), (0, 0), rope, &cards, 1.0, false, 56));
+        assert!(!on_the_line(pp(200, 200), screen(), (0, 0), rope, &cards, 1.0, false, 56));
+    }
+
+    /// The margin around a card counts; just outside it does not.
+    #[test]
+    fn margin_around_a_card_counts() {
+        let cards = vec![card(885.0)];
+        let rope = rope_depth(1920.0, 1.0);
+        assert!(on_the_line(pp(883, 120), screen(), (0, 0), rope, &cards, 1.0, false, 56));
+        assert!(!on_the_line(pp(868, 120), screen(), (0, 0), rope, &cards, 1.0, false, 56));
+    }
+
+    /// An empty line only owns the band that called it down.
+    #[test]
+    fn empty_line_owns_only_the_catch_band() {
+        let rope = rope_depth(1920.0, 1.0);
+        assert!(on_the_line(pp(960, 30), screen(), (0, 0), rope, &[], 1.0, true, 56));
+        assert!(!on_the_line(pp(960, 120), screen(), (0, 0), rope, &[], 1.0, true, 56));
+    }
+
+    /// One second to peek, 0.2 s to leave once the pointer is off the line.
+    #[test]
+    fn timings_match_the_mac() {
+        assert_eq!(PEEK_FOR, Duration::from_millis(1000));
+        assert_eq!(RETRACT_DELAY, Duration::from_millis(200));
+    }
+
+    /// A repeated picture is recognised by its fingerprint.
+    #[test]
+    fn repeated_picture_is_recognised() {
+        let shot = |hash: u64| Shot {
+            width: 4, height: 4, pixels: vec![0; 64], hash, path: None, drag_file: None,
+        };
+        let line = vec![shot(7)];
+        assert!(already_hanging(&line, 7));
+        assert!(!already_hanging(&line, 8));
     }
 }
